@@ -89,11 +89,98 @@ function sameBlock(src, a, b) {
   return true;
 }
 
+// Return true if index in HTML/HTM is in visible body text (not inside <!-- comment -->, <tag attr>, or <head>/<script>/<style>).
+function isVisibleHtmlPos(src, index) {
+  const before = src.slice(0, index);
+  const lastCommentOpen = before.lastIndexOf('<!--');
+  if (lastCommentOpen !== -1 && before.indexOf('-->', lastCommentOpen + 4) === -1) return false;
+  const lastLt = before.lastIndexOf('<');
+  const lastGt = before.lastIndexOf('>');
+  if (lastLt > lastGt) return false;
+  const bodyIdx = src.search(/<body\b/i);
+  if (bodyIdx !== -1 && index < bodyIdx) return false;
+  for (const tag of ['script', 'style', 'title', 'noscript', 'template']) {
+    const openRe = new RegExp(`<${tag}\\b`, 'gi');
+    const closeRe = new RegExp(`</${tag}>`, 'gi');
+    let lastOpen = -1, lastClose = -1, x;
+    while ((x = openRe.exec(before))) lastOpen = x.index;
+    while ((x = closeRe.exec(before))) lastClose = x.index;
+    if (lastOpen !== -1 && lastOpen > lastClose) return false;
+  }
+  return true;
+}
+
+// Resolve a URL pathname (e.g. "/" or "/about-us/AboutUs.html") to a file on disk if one exists.
+function resolvePageFile(page) {
+  if (!page) return null;
+  let rel = decodeURIComponent(String(page).split(/[?#]/)[0]).replace(/^\/+/, '');
+  const candidates = [];
+  if (!rel || rel.endsWith('/')) {
+    candidates.push(path.join(ROOT, rel, 'index.html'), path.join(ROOT, rel, 'index.htm'));
+  } else {
+    candidates.push(
+      path.join(ROOT, rel),
+      path.join(ROOT, rel + '.html'),
+      path.join(ROOT, rel + '.htm'),
+      path.join(ROOT, rel, 'index.html')
+    );
+  }
+  for (const c of candidates) {
+    try { if (fs.statSync(c).isFile()) return path.resolve(c); } catch {}
+  }
+  return null;
+}
+
+// Score how well the enclosing opening tag & selector ancestors match the edited DOM element.
+function htmlMatchScore(m, meta) {
+  if (!meta) return 0;
+  let score = 0;
+  if (meta.html) {
+    const tagMatch = meta.html.match(/^<([a-z0-9-]+)([^>]*)>/i);
+    if (tagMatch) {
+      const tag = tagMatch[1].toLowerCase();
+      const clsMatch = tagMatch[2].match(/\bclass=["']([^"']+)["']/i);
+      const classes = clsMatch ? clsMatch[1].trim().split(/\s+/).filter(Boolean) : [];
+      const nearBefore = m.src.slice(Math.max(0, m.index - 400), m.index);
+      const openTagRe = new RegExp(`<${tag}\\b([^>]*)>[^<]*$`, 'i');
+      const srcTag = nearBefore.match(openTagRe);
+      if (srcTag) {
+        score += 0.6;
+        const srcAttrs = srcTag[1];
+        let matchedCls = 0;
+        for (const c of classes.slice(0, 6)) {
+          if (srcAttrs.includes(c)) matchedCls++;
+        }
+        if (classes.length) score += (matchedCls / Math.min(classes.length, 6)) * 0.8;
+      }
+    }
+  }
+  if (meta.selector) {
+    const idMatch = meta.selector.match(/#([A-Za-z0-9_-]+)/g);
+    if (idMatch) {
+      const windowBefore = m.src.slice(Math.max(0, m.index - 3000), m.index);
+      for (const idToken of idMatch) {
+        const idName = idToken.slice(1);
+        if (new RegExp(`\\bid=["']${idName}["']`).test(windowBefore)) score += 0.7;
+      }
+    }
+    const selParts = meta.selector.split('>').map(s => s.trim()).filter(Boolean);
+    const parentPart = selParts.length >= 2 ? selParts[selParts.length - 2] : null;
+    if (parentPart) {
+      const pTag = parentPart.split(/[.#:\[]/)[0];
+      const nearBefore = m.src.slice(Math.max(0, m.index - 800), m.index);
+      if (pTag && new RegExp(`<${pTag}\\b`, 'i').test(nearBefore)) score += 0.25;
+    }
+  }
+  return score;
+}
+
 // When the same text appears several times, pick the occurrence whose
-// neighbourhood in the file contains the most sibling texts from the same card.
-function disambiguate(matches, ctx) {
-  if (!ctx || !ctx.length) return null;
-  // Score = sum over sibling texts of 1/(1+distance/60) to the nearest occurrence in the same file.
+// neighbourhood in the file contains the most sibling texts from the same card + matching HTML tag/selector.
+function disambiguate(matches, ctx, meta) {
+  const hasCtx = ctx && ctx.length;
+  const hasMeta = meta && (meta.html || meta.selector);
+  if (!hasCtx && !hasMeta) return null;
   const cache = new Map();
   const positions = (src, c) => {
     const k = c + '\u0000' + src.length;
@@ -105,26 +192,28 @@ function disambiguate(matches, ctx) {
     return cache.get(k);
   };
   const scored = matches.map(m => {
-    let s = 0;
-    for (const c of ctx) {
-      if (c.trim().length < 3) continue;
-      const ps = positions(m.src, c);
-      if (!ps.length) continue;
-      let best = 0;
-      for (const p of ps) {
-        const d = Math.abs(p - m.index);
-        if (d >= 300) continue;
-        best = Math.max(best, (1 / (1 + d / 60)) * (sameBlock(m.src, p, m.index) ? 1 : 0.15));
+    let s = htmlMatchScore(m, meta);
+    if (hasCtx) {
+      for (const c of ctx) {
+        if (c.trim().length < 3) continue;
+        const ps = positions(m.src, c);
+        if (!ps.length) continue;
+        let best = 0;
+        for (const p of ps) {
+          const d = Math.abs(p - m.index);
+          if (d >= 1800) continue;
+          best = Math.max(best, (1 / (1 + d / 180)) * (sameBlock(m.src, p, m.index) ? 1 : 0.25));
+        }
+        s += best;
       }
-      s += best;
     }
     return { m, s };
   }).sort((a, b) => b.s - a.s);
-  if (scored[0].s > 0.05 && scored[0].s > (scored[1] ? scored[1].s * 1.2 : 0)) return scored[0].m;
+  if (scored[0].s > 0.05 && scored[0].s > (scored[1] ? scored[1].s * 1.12 : 0)) return scored[0].m;
   return null;
 }
 
-function findMatches(oldText) {
+function findMatches(oldText, pageFile) {
   const re0 = textRegex(oldText);
   const out = [];
   scanned = 0;
@@ -132,13 +221,27 @@ function findMatches(oldText) {
     scanned++;
     const src = fs.readFileSync(file, 'utf8');
     const re = new RegExp(re0.source, 'g');
+    const isHtml = /\.(html?|htm)$/i.test(file);
     let m;
     while ((m = re.exec(src))) {
-      out.push({ file, index: m.index, length: m[0].length, line: src.slice(0, m.index).split('\n').length, src });
+      out.push({
+        file,
+        index: m.index,
+        length: m[0].length,
+        line: src.slice(0, m.index).split('\n').length,
+        src,
+        visible: isHtml ? isVisibleHtmlPos(src, m.index) : true
+      });
       if (m[0].length === 0) re.lastIndex++;
     }
   }
-  return out;
+  let filtered = out;
+  if (pageFile) {
+    const inPage = filtered.filter(m => path.resolve(m.file) === pageFile);
+    if (inPage.length) filtered = inPage;
+  }
+  const vis = filtered.filter(m => m.visible);
+  return vis.length ? vis : filtered;
 }
 
 function escapeFor(file, before, text) {
@@ -156,11 +259,12 @@ function escapeFor(file, before, text) {
   return text;
 }
 
-function applyText(oldText, newText, ctx) {
-  let matches = findMatches(oldText);
+function applyText(oldText, newText, ctx, meta) {
+  const pageFile = resolvePageFile(meta && meta.page);
+  let matches = findMatches(oldText, pageFile);
   if (matches.length === 0) return { status: 'notfound' };
   if (matches.length > 1) {
-    const pick = disambiguate(matches, ctx);
+    const pick = disambiguate(matches, ctx, meta);
     if (!pick) return { status: 'ambiguous', candidates: matches.slice(0, 8).map(m => `${path.relative(ROOT, m.file)}:${m.line}`) };
     matches = [pick];
   }
@@ -260,7 +364,7 @@ function save(body) {
 
   for (const e of body.edits || []) {
     if (!e.old || !e.old.trim()) continue;
-    const r = applyText(e.old, e.new ?? '', e.ctx);
+    const r = applyText(e.old, e.new ?? '', e.ctx, { page: body.page, selector: e.selector, html: e.html });
     if (r.status === 'applied') {
       applied.push({ old: e.old, new: e.new, file: r.file, line: r.line });
       console.log(`  ✓ ${r.file}:${r.line}  "${e.old}" -> "${e.new}"`);
